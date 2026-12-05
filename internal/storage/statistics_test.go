@@ -1,8 +1,11 @@
 package storage
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -12,6 +15,110 @@ import (
 	"github.com/Jacko-John/cpa-usage-statistics/internal/statistics"
 	"github.com/Jacko-John/cpa-usage-statistics/internal/testutil"
 )
+
+func TestLegacyPricingUpgradePreservesModelBehaviorAndRecords(t *testing.T) {
+	enabled, disabled := true, false
+	for _, test := range []struct {
+		name                   string
+		legacy, modelA, modelB *bool
+		wantA, wantB           bool
+		cost                   float64
+	}{
+		{name: "released-v0.5", wantA: true, wantB: true, cost: 0.03},
+		{name: "legacy-global-off", legacy: &disabled, cost: 0.003},
+		{name: "model-override", legacy: &enabled, modelA: &disabled, wantB: true, cost: 0.012},
+		{name: "saved-model-switches", modelA: &enabled, modelB: &disabled, wantA: true, cost: 0.021},
+		{name: "explicit-off", modelA: &disabled, modelB: &disabled, cost: 0.003},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "usage.db")
+			store, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prices := map[string]any{}
+			for model, flag := range map[string]*bool{"model-a": test.modelA, "model-b": test.modelB} {
+				price := map[string]any{"input": 1, "contextTiers": []statistics.ContextTierPrice{{Threshold: 100, Input: 10}}}
+				if flag != nil {
+					price["contextTiersEnabled"] = *flag
+				}
+				prices[model] = price
+				if err := store.Insert(ctx, usagemodel.Record{
+					ID: model, Timestamp: time.Now().Add(-time.Minute), APIKey: "fixture-key", Model: model,
+					ServiceTier: "priority", Tokens: usagemodel.TokenStats{InputTokens: 1000, TotalTokens: 1000},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			legacy := map[string]any{
+				"prices":           prices,
+				"tier_multipliers": []statistics.TierMultiplier{{Model: "model-a", Tier: "priority", Multiplier: 2}},
+			}
+			if test.legacy != nil {
+				legacy["context_tiers_enabled"] = *test.legacy
+			}
+			encoded, err := json.Marshal(legacy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.db.ExecContext(ctx, "INSERT INTO usage_pricing (name,config) VALUES (?,?)", pricingRowName, encoded); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			upgraded, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = upgraded.Close() })
+			got := upgraded.Pricing()
+			if got.Prices["model-a"].ContextTiersEnabled != test.wantA || got.Prices["model-b"].ContextTiersEnabled != test.wantB {
+				t.Fatalf("upgrade changed model behavior: %+v", got)
+			}
+			summary, err := upgraded.SummaryJSON("all", time.Now().Unix())
+			if err != nil {
+				t.Fatal(err)
+			}
+			decoded := testutil.DecodeUsageSummary(t, summary)
+			if decoded.TotalRequests != 2 || decoded.TotalTokens != 2000 {
+				t.Fatalf("usage changed: %+v", decoded)
+			}
+			testutil.AssertCost(t, decoded.TotalCost, test.cost)
+			var stored []byte
+			if err := upgraded.db.QueryRowContext(ctx, "SELECT config FROM usage_pricing WHERE name=?", pricingRowName).Scan(&stored); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(stored, encoded) {
+				t.Fatal("opening the database rewrote legacy pricing")
+			}
+			if _, err := upgraded.PatchPricing(ctx, PricingPatch{ContextTiersEnabled: map[string]bool{"model-a": false}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := upgraded.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = reopened.Close() })
+			if reopened.Pricing().Prices["model-a"].ContextTiersEnabled || reopened.Pricing().Prices["model-b"].ContextTiersEnabled != test.wantB {
+				t.Fatal("saved model switches changed after restart", reopened.Pricing())
+			}
+			newPrices := maps.Clone(reopened.Pricing().Prices)
+			newPrices["new-model"] = statistics.ModelPrice{Input: 1, ContextTiers: []statistics.ContextTierPrice{{Threshold: 100, Input: 10}}}
+			updated, err := reopened.PatchPricing(ctx, PricingPatch{Prices: &newPrices})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if updated.Prices["new-model"].ContextTiersEnabled {
+				t.Fatal("new model did not default to base pricing")
+			}
+		})
+	}
+}
 
 func TestStoreStatisticsPricingDeleteAndMemoryRead(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.db")
@@ -329,7 +436,8 @@ func TestUsagePricingPersistsAcrossRestart(t *testing.T) {
 	pricing := statistics.Pricing{
 		Prices: map[string]statistics.ModelPrice{
 			"model-a": {
-				Input: 1,
+				Input:               1,
+				ContextTiersEnabled: true,
 				ContextTiers: []statistics.ContextTierPrice{
 					{Threshold: 500_000, Input: 2},
 				},
@@ -547,4 +655,74 @@ func TestStoreCoordinatesDeleteWithPricingRebuild(t *testing.T) {
 		t.Fatalf("summary requests = %d, want 10", summary.TotalRequests)
 	}
 	testutil.AssertCost(t, summary.TotalCost, 20)
+}
+
+func TestPricingPatchesMergeConcurrentModelsAndPrices(t *testing.T) {
+	store := newTestStore(t)
+	ctx := t.Context()
+	for range 20 {
+		if _, err := store.UpdatePricing(ctx, statistics.Pricing{
+			Prices: map[string]statistics.ModelPrice{"model-a": {Input: 2}, "model-b": {Input: 2}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		prices := map[string]statistics.ModelPrice{"model-a": {Input: 3}, "model-b": {Input: 4}}
+		start := make(chan struct{})
+		errors := make(chan error, 3)
+		for _, patch := range []PricingPatch{
+			{Prices: &prices},
+			{ContextTiersEnabled: map[string]bool{"model-a": true}},
+			{ContextTiersEnabled: map[string]bool{"model-b": true}},
+		} {
+			go func() {
+				<-start
+				_, err := store.PatchPricing(ctx, patch)
+				errors <- err
+			}()
+		}
+		close(start)
+		for range 3 {
+			if err := <-errors; err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := store.Pricing()
+		if !got.Prices["model-a"].ContextTiersEnabled || !got.Prices["model-b"].ContextTiersEnabled ||
+			got.Prices["model-a"].Input != 3 || got.Prices["model-b"].Input != 4 {
+			t.Fatalf("concurrent field updates overwrote each other: %+v", got)
+		}
+	}
+}
+
+func TestContextTierPatchFailureKeepsCurrentPricingAndCost(t *testing.T) {
+	store := newTestStore(t)
+	ctx := t.Context()
+	if _, err := store.UpdatePricing(ctx, statistics.Pricing{
+		Prices: map[string]statistics.ModelPrice{
+			"model-a": {Input: 1, ContextTiersEnabled: true, ContextTiers: []statistics.ContextTierPrice{{Threshold: 100, Input: 10}}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Insert(ctx, usagemodel.Record{
+		ID: "record", Timestamp: time.Now().Add(-time.Minute), Model: "model-a",
+		Tokens: usagemodel.TokenStats{InputTokens: 1000, TotalTokens: 1000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `CREATE TRIGGER reject_usage_pricing
+BEFORE INSERT ON usage_pricing BEGIN SELECT RAISE(FAIL, 'pricing rejected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PatchPricing(ctx, PricingPatch{ContextTiersEnabled: map[string]bool{"model-a": false}}); err == nil {
+		t.Fatal("switch update unexpectedly succeeded")
+	}
+	if !store.Pricing().Prices["model-a"].ContextTiersEnabled {
+		t.Fatal("failed save changed the active switch")
+	}
+	summary, err := store.SummaryJSON("all", time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.AssertCost(t, testutil.DecodeUsageSummary(t, summary).TotalCost, 0.01)
 }

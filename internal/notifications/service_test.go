@@ -268,18 +268,22 @@ func TestNotificationSharedContextTierPricing(t *testing.T) {
 		price := pricing.Prices["model"]
 		price.ContextTiers[0].Threshold = threshold
 		pricing.Prices["model"] = price
-		if err := s.Statistics.Rebuild(ctx, s.DB, pricing); err != nil {
-			t.Fatal(err)
+		for _, enabled := range []bool{true, false} {
+			price.ContextTiersEnabled = enabled
+			pricing.Prices["model"] = price
+			if err := s.Statistics.Rebuild(ctx, s.DB, pricing); err != nil {
+				t.Fatal(err)
+			}
+			var want float64
+			for _, r := range records {
+				want += statistics.CalculateStoredRecordCost(r, pricing.Prices, statistics.BuildTierMultiplierIndex(pricing.TierMultipliers))
+			}
+			h, err := s.HistoryGet(ctx, id, base+120)
+			if err != nil || len(h.Current) != 1 || h.Current[0].Requests != int64(len(records)) {
+				t.Fatal(h, err)
+			}
+			testutil.AssertCost(t, h.Current[0].Cost, want)
 		}
-		var want float64
-		for _, r := range records {
-			want += statistics.CalculateStoredRecordCost(r, pricing.Prices, statistics.BuildTierMultiplierIndex(pricing.TierMultipliers))
-		}
-		h, err := s.HistoryGet(ctx, id, base+120)
-		if err != nil || len(h.Current) != 1 || h.Current[0].Requests != int64(len(records)) {
-			t.Fatal(h, err)
-		}
-		testutil.AssertCost(t, h.Current[0].Cost, want)
 	}
 }
 

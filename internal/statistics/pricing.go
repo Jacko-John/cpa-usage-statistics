@@ -22,6 +22,8 @@ type ModelPrice struct {
 	CacheCreate  float64            `json:"cacheCreate"`
 	CacheRead    float64            `json:"cacheRead"`
 	ContextTiers []ContextTierPrice `json:"contextTiers,omitempty"`
+	// ContextTiersEnabled applies only to this model and defaults to base pricing.
+	ContextTiersEnabled bool `json:"contextTiersEnabled"`
 }
 
 type TierMultiplier struct {
@@ -132,11 +134,13 @@ func calculateStatisticsRecordCost(
 		CacheCreate: price.CacheCreate,
 		CacheRead:   price.CacheRead,
 	}
-	selectedThreshold := float64(-1)
-	for _, tier := range price.ContextTiers {
-		if contextTokens > tier.Threshold && tier.Threshold > selectedThreshold {
-			selected = tier
-			selectedThreshold = tier.Threshold
+	if price.ContextTiersEnabled {
+		selectedThreshold := float64(-1)
+		for _, tier := range price.ContextTiers {
+			if contextTokens > tier.Threshold && tier.Threshold > selectedThreshold {
+				selected = tier
+				selectedThreshold = tier.Threshold
+			}
 		}
 	}
 	const priceUnit = 1_000_000

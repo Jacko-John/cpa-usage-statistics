@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 	usagemodel "github.com/Jacko-John/cpa-usage-statistics/internal/model"
 	"github.com/Jacko-John/cpa-usage-statistics/internal/protocol"
 	"github.com/Jacko-John/cpa-usage-statistics/internal/statistics"
+	"github.com/Jacko-John/cpa-usage-statistics/internal/storage"
 )
 
 const maxUsageEvents = 100
@@ -120,17 +122,64 @@ func usagePricingGet() ([]byte, error) {
 	return protocol.OK(jsonManagementResponse(200, store.Pricing()))
 }
 
-// usagePricingPut 持久化价格并在切换前重建全部预计算成本。
+// usagePricingPut replaces prices and multipliers, retaining omitted model switches.
 func usagePricingPut(req protocol.ManagementRequest) ([]byte, error) {
+	var body *struct {
+		Prices map[string]struct {
+			statistics.ModelPrice
+			ContextTiersEnabled *bool `json:"contextTiersEnabled"`
+		} `json:"prices"`
+		TierMultipliers []statistics.TierMultiplier `json:"tier_multipliers"`
+	}
+	if len(req.Body) == 0 || json.Unmarshal(req.Body, &body) != nil || body == nil {
+		return protocol.OK(managementErrorResponse(400, "invalid body"))
+	}
+	prices := make(map[string]statistics.ModelPrice, len(body.Prices))
+	switches := make(map[string]bool)
+	for model, price := range body.Prices {
+		model = strings.TrimSpace(model)
+		if model == "" {
+			continue
+		}
+		prices[model] = price.ModelPrice
+		if price.ContextTiersEnabled != nil {
+			switches[model] = *price.ContextTiersEnabled
+		}
+	}
+	return updateUsagePricing(storage.PricingPatch{
+		Prices:              &prices,
+		TierMultipliers:     &body.TierMultipliers,
+		ContextTiersEnabled: switches,
+	})
+}
+
+// usagePricingPatch changes one model's switch, preserving all other models and rates.
+func usagePricingPatch(req protocol.ManagementRequest) ([]byte, error) {
+	var body struct {
+		Model               string `json:"model"`
+		ContextTiersEnabled *bool  `json:"context_tiers_enabled"`
+	}
+	if json.Unmarshal(req.Body, &body) != nil || body.ContextTiersEnabled == nil {
+		return protocol.OK(managementErrorResponse(400, "context_tiers_enabled must be a boolean"))
+	}
+	body.Model = strings.TrimSpace(body.Model)
+	if body.Model == "" {
+		return protocol.OK(managementErrorResponse(400, "model is required"))
+	}
+	return updateUsagePricing(storage.PricingPatch{
+		ContextTiersEnabled: map[string]bool{body.Model: *body.ContextTiersEnabled},
+	})
+}
+
+func updateUsagePricing(patch storage.PricingPatch) ([]byte, error) {
 	store := currentStore()
 	if store == nil {
 		return protocol.OK(managementErrorResponse(400, "usage store unavailable"))
 	}
-	var pricing statistics.Pricing
-	if len(req.Body) == 0 || json.Unmarshal(req.Body, &pricing) != nil {
-		return protocol.OK(managementErrorResponse(400, "invalid body"))
+	updated, err := store.PatchPricing(context.Background(), patch)
+	if errors.Is(err, storage.ErrModelPriceNotFound) {
+		return protocol.OK(managementErrorResponse(404, "model price not found"))
 	}
-	updated, err := store.UpdatePricing(context.Background(), pricing)
 	if err != nil {
 		return protocol.OK(managementErrorResponse(500, "failed to update usage pricing"))
 	}

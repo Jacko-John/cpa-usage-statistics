@@ -116,7 +116,7 @@ func TestUsagePricingManagementRoutes(t *testing.T) {
 			methods = append(methods, route.Method)
 		}
 	}
-	if len(methods) != 2 || methods[0] != "GET" || methods[1] != "PUT" {
+	if len(methods) != 3 || methods[0] != "GET" || methods[1] != "PUT" || methods[2] != "PATCH" {
 		t.Fatalf("pricing methods = %v", methods)
 	}
 
@@ -182,4 +182,156 @@ func TestUsagePricingManagementRoutes(t *testing.T) {
 		t.Fatalf("summary status = %d body=%s", response.StatusCode, response.Body)
 	}
 	testutil.AssertCost(t, testutil.DecodeUsageSummary(t, response.Body).TotalCost, 2)
+}
+
+func TestUsagePricingKeepsContextTierSwitchOnPanelSave(t *testing.T) {
+	store := newTestStore(t)
+	useGlobalSafetyStore(t, safetycontrol.New(), store)
+
+	body, err := json.Marshal(statistics.Pricing{
+		Prices: map[string]statistics.ModelPrice{
+			"model-a": {Input: 2, ContextTiersEnabled: true},
+			"model-b": {Input: 4, ContextTiersEnabled: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal pricing: %v", err)
+	}
+	response := callManagementForTest(t, protocol.ManagementRequest{
+		Method: "PUT",
+		Path:   "/v0/management" + managementPricingPath,
+		Body:   body,
+	})
+	if response.StatusCode != 200 {
+		t.Fatalf("pricing PUT status = %d body=%s", response.StatusCode, response.Body)
+	}
+	var saved statistics.Pricing
+	if err := json.Unmarshal(response.Body, &saved); err != nil {
+		t.Fatalf("unmarshal pricing PUT: %v", err)
+	}
+	if !saved.Prices["model-a"].ContextTiersEnabled {
+		t.Fatalf("context_tiers_enabled = false, want true")
+	}
+
+	// 管理面板只提交价格和倍率，未携带开关时应沿用已保存的值。
+	panelBody, err := json.Marshal(map[string]any{
+		"prices":           map[string]any{"model-a": map[string]any{"input": 3}, "model-b": map[string]any{"input": 4}},
+		"tier_multipliers": []any{},
+	})
+	if err != nil {
+		t.Fatalf("marshal panel pricing: %v", err)
+	}
+	response = callManagementForTest(t, protocol.ManagementRequest{
+		Method: "PUT",
+		Path:   "/v0/management" + managementPricingPath,
+		Body:   panelBody,
+	})
+	if response.StatusCode != 200 {
+		t.Fatalf("panel pricing PUT status = %d body=%s", response.StatusCode, response.Body)
+	}
+	var panelSaved statistics.Pricing
+	if err := json.Unmarshal(response.Body, &panelSaved); err != nil {
+		t.Fatalf("unmarshal panel pricing PUT: %v", err)
+	}
+	if !panelSaved.Prices["model-a"].ContextTiersEnabled || panelSaved.Prices["model-b"].ContextTiersEnabled {
+		t.Fatalf("panel save dropped context_tiers_enabled: %+v", panelSaved)
+	}
+	if got := panelSaved.Prices["model-a"].Input; got != 3 {
+		t.Fatalf("panel save price = %v, want 3", got)
+	}
+}
+
+func TestUsagePricingSwitchPatchPreservesPricesAndRebuildsCost(t *testing.T) {
+	store := newTestStore(t)
+	useGlobalSafetyStore(t, nil, store)
+	pricing := statistics.Pricing{
+		Prices: map[string]statistics.ModelPrice{
+			"model-a": {Input: 1, ContextTiersEnabled: true, ContextTiers: []statistics.ContextTierPrice{{Threshold: 100, Input: 10}}},
+			"model-b": {Input: 1, ContextTiersEnabled: false, ContextTiers: []statistics.ContextTierPrice{{Threshold: 100, Input: 10}}},
+		},
+		TierMultipliers: []statistics.TierMultiplier{
+			{Model: "model-a", Tier: "priority", Multiplier: 2},
+			{Model: "model-b", Tier: "priority", Multiplier: 2},
+		},
+	}
+	if _, err := store.UpdatePricing(t.Context(), pricing); err != nil {
+		t.Fatal(err)
+	}
+	for _, model := range []string{"model-a", "model-b"} {
+		if err := store.Insert(t.Context(), usagemodel.Record{
+			ID: model, Timestamp: time.Now().Add(-time.Minute), Model: model, ServiceTier: "priority",
+			Tokens: usagemodel.TokenStats{InputTokens: 1000, TotalTokens: 1000},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, change := range []struct {
+		model   string
+		enabled bool
+		cost    float64
+	}{
+		{"model-a", false, 0.004},
+		{"model-b", true, 0.022},
+		{"model-a", true, 0.04},
+		{"model-b", false, 0.022},
+	} {
+		body, err := json.Marshal(map[string]any{"model": change.model, "context_tiers_enabled": change.enabled})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response := callManagementForTest(t, protocol.ManagementRequest{
+			Method: "PATCH", Path: "/v0/management" + managementPricingPath, Body: body,
+		})
+		if response.StatusCode != 200 {
+			t.Fatalf("pricing PATCH status = %d body=%s", response.StatusCode, response.Body)
+		}
+		var updated statistics.Pricing
+		if err := json.Unmarshal(response.Body, &updated); err != nil {
+			t.Fatal(err)
+		}
+		price := pricing.Prices[change.model]
+		price.ContextTiersEnabled = change.enabled
+		pricing.Prices[change.model] = price
+		_, wantKey := statistics.NormalizePricing(pricing)
+		_, gotKey := statistics.NormalizePricing(updated)
+		if gotKey != wantKey {
+			t.Fatalf("switch PATCH replaced prices or multipliers: got=%s want=%s", gotKey, wantKey)
+		}
+		response = callManagementForTest(t, protocol.ManagementRequest{
+			Method: "GET", Path: "/v0/management" + managementPricingPath,
+		})
+		var read struct {
+			Prices map[string]struct {
+				Enabled *bool `json:"contextTiersEnabled"`
+			} `json:"prices"`
+		}
+		if err := json.Unmarshal(response.Body, &read); err != nil || read.Prices[change.model].Enabled == nil || *read.Prices[change.model].Enabled != change.enabled {
+			t.Fatalf("GET must return an explicit switch: body=%s err=%v", response.Body, err)
+		}
+		summary, err := store.SummaryJSON("all", time.Now().Unix())
+		if err != nil {
+			t.Fatal(err)
+		}
+		testutil.AssertCost(t, testutil.DecodeUsageSummary(t, summary).TotalCost, change.cost)
+	}
+}
+
+func TestUsagePricingSwitchPatchRequiresBoolean(t *testing.T) {
+	store := newTestStore(t)
+	useGlobalSafetyStore(t, nil, store)
+	for _, body := range []string{"", "null", "{}", `{"context_tiers_enabled":true}`, `{"model":" ","context_tiers_enabled":true}`, `{"model":"model-a","context_tiers_enabled":null}`, `{"model":"model-a","context_tiers_enabled":"false"}`, `{"model":"model-a","context_tiers_enabled":0}`} {
+		response := callManagementForTest(t, protocol.ManagementRequest{
+			Method: "PATCH", Path: "/v0/management" + managementPricingPath, Body: []byte(body),
+		})
+		if response.StatusCode != 400 {
+			t.Fatalf("body=%q status=%d, want 400", body, response.StatusCode)
+		}
+	}
+	response := callManagementForTest(t, protocol.ManagementRequest{
+		Method: "PATCH", Path: "/v0/management" + managementPricingPath,
+		Body: []byte(`{"model":"missing","context_tiers_enabled":true}`),
+	})
+	if response.StatusCode != 404 || len(store.Pricing().Prices) != 0 {
+		t.Fatal("unknown model must not create a price", response.StatusCode, store.Pricing())
+	}
 }

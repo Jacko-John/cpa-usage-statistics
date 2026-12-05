@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -34,9 +36,33 @@ func (s *Store) loadUsagePricing(ctx context.Context) (statistics.Pricing, error
 	if err != nil {
 		return statistics.Pricing{}, fmt.Errorf("usage sqlite load pricing: %w", err)
 	}
-	var pricing statistics.Pricing
-	if err := json.Unmarshal(encoded, &pricing); err != nil {
+	var saved struct {
+		Prices map[string]struct {
+			statistics.ModelPrice
+			Enabled *bool `json:"contextTiersEnabled"`
+		} `json:"prices"`
+		TierMultipliers []statistics.TierMultiplier `json:"tier_multipliers"`
+		LegacyEnabled   *bool                       `json:"context_tiers_enabled"`
+	}
+	if err := json.Unmarshal(encoded, &saved); err != nil {
 		return statistics.Pricing{}, fmt.Errorf("usage sqlite decode pricing: %w", err)
+	}
+	pricing := statistics.Pricing{
+		Prices:          make(map[string]statistics.ModelPrice, len(saved.Prices)),
+		TierMultipliers: saved.TierMultipliers,
+	}
+	for model, value := range saved.Prices {
+		price := value.ModelPrice
+		// Released versions applied context tiers unconditionally. Preserve that
+		// behavior for stored legacy prices; newly added models still default off.
+		price.ContextTiersEnabled = true
+		if saved.LegacyEnabled != nil {
+			price.ContextTiersEnabled = *saved.LegacyEnabled
+		}
+		if value.Enabled != nil {
+			price.ContextTiersEnabled = *value.Enabled
+		}
+		pricing.Prices[model] = price
 	}
 	pricing, _ = statistics.NormalizePricing(pricing)
 	return pricing, nil
@@ -57,14 +83,64 @@ func (s *Store) Pricing() statistics.Pricing {
 	return s.statistics.Pricing()
 }
 
-func (s *Store) UpdatePricing(ctx context.Context, pricing statistics.Pricing) (statistics.Pricing, error) {
-	pricing, pricingKey := statistics.NormalizePricing(pricing)
-	if s.statistics.PricingKey() == pricingKey {
-		return pricing, nil
-	}
+// PricingPatch replaces supplied rates and tiers, preserving existing model switches.
+// ContextTiersEnabled explicitly updates the named models. Empty collection pointers
+// clear the corresponding prices or multipliers; nil pointers retain their latest values.
+type PricingPatch struct {
+	Prices              *map[string]statistics.ModelPrice
+	TierMultipliers     *[]statistics.TierMultiplier
+	ContextTiersEnabled map[string]bool
+}
 
+var ErrModelPriceNotFound = errors.New("model price not found")
+
+// UpdatePricing replaces the complete pricing configuration.
+func (s *Store) UpdatePricing(ctx context.Context, pricing statistics.Pricing) (statistics.Pricing, error) {
+	switches := make(map[string]bool, len(pricing.Prices))
+	for model, price := range pricing.Prices {
+		if model = strings.TrimSpace(model); model != "" {
+			switches[model] = price.ContextTiersEnabled
+		}
+	}
+	return s.PatchPricing(ctx, PricingPatch{
+		Prices:              &pricing.Prices,
+		TierMultipliers:     &pricing.TierMultipliers,
+		ContextTiersEnabled: switches,
+	})
+}
+
+// PatchPricing merges changes while holding the rebuild lock so omitted fields cannot
+// restore stale values after another pricing update finishes.
+func (s *Store) PatchPricing(ctx context.Context, patch PricingPatch) (statistics.Pricing, error) {
 	s.rebuildMu.Lock()
 	defer s.rebuildMu.Unlock()
+	pricing := s.statistics.Pricing()
+	if patch.Prices != nil {
+		prices := make(map[string]statistics.ModelPrice, len(*patch.Prices))
+		for model, price := range *patch.Prices {
+			model = strings.TrimSpace(model)
+			if model == "" {
+				continue
+			}
+			price.ContextTiersEnabled = pricing.Prices[model].ContextTiersEnabled
+			prices[model] = price
+		}
+		pricing.Prices = prices
+	} else if len(patch.ContextTiersEnabled) != 0 {
+		pricing.Prices = maps.Clone(pricing.Prices)
+	}
+	if patch.TierMultipliers != nil {
+		pricing.TierMultipliers = *patch.TierMultipliers
+	}
+	for model, enabled := range patch.ContextTiersEnabled {
+		price, exists := pricing.Prices[model]
+		if !exists {
+			return statistics.Pricing{}, fmt.Errorf("%w: %s", ErrModelPriceNotFound, model)
+		}
+		price.ContextTiersEnabled = enabled
+		pricing.Prices[model] = price
+	}
+	pricing, pricingKey := statistics.NormalizePricing(pricing)
 	if s.statistics.PricingKey() == pricingKey {
 		return pricing, nil
 	}

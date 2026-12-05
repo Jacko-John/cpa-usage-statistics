@@ -71,6 +71,8 @@ func handleManagement(request []byte) ([]byte, error) {
 			return usagePricingGet()
 		case "PUT":
 			return usagePricingPut(req)
+		case "PATCH":
+			return usagePricingPatch(req)
 		}
 	case managementSafetyKeysPath:
 		if method == "GET" {

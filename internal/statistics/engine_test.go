@@ -238,10 +238,11 @@ func TestUsageStatisticsRangeBoundaries(t *testing.T) {
 func TestCalculateStoredRecordCost(t *testing.T) {
 	prices := map[string]ModelPrice{
 		"model-a": {
-			Input:       1,
-			Output:      2,
-			CacheCreate: 3,
-			CacheRead:   4,
+			Input:               1,
+			Output:              2,
+			CacheCreate:         3,
+			CacheRead:           4,
+			ContextTiersEnabled: true,
 			ContextTiers: []ContextTierPrice{
 				{Threshold: 100, Input: 10, Output: 20, CacheCreate: 30, CacheRead: 40},
 				{Threshold: 100, Input: 99, Output: 99, CacheCreate: 99, CacheRead: 99},
@@ -472,4 +473,31 @@ func BenchmarkUsageSummaryJSON(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func TestCalculateStoredRecordCostWithoutContextTiers(t *testing.T) {
+	prices := map[string]ModelPrice{
+		"model-a": {
+			Input:  1,
+			Output: 2,
+			ContextTiers: []ContextTierPrice{
+				{Threshold: 100, Input: 10, Output: 20},
+			},
+		},
+	}
+	record := usagemodel.Record{
+		Model:    "model-a",
+		Provider: "openai",
+		Tokens:   usagemodel.TokenStats{InputTokens: 1_000, TotalTokens: 1_000},
+	}
+
+	price := prices["model-a"]
+	price.ContextTiersEnabled = true
+	prices["model-a"] = price
+	prices["model-b"] = price
+	price.ContextTiersEnabled = false
+	prices["model-a"] = price
+	testutil.AssertCost(t, CalculateStoredRecordCost(record, prices, nil), 0.001)
+	record.Model = "model-b"
+	testutil.AssertCost(t, CalculateStoredRecordCost(record, prices, nil), 0.01)
 }

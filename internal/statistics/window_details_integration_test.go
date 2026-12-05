@@ -26,7 +26,7 @@ func TestUsageAPIWindowDetailsCachedAndHistorical(t *testing.T) {
 			}
 			pricing := statistics.Pricing{
 				Prices: map[string]statistics.ModelPrice{
-					"model": {Input: 2, Output: 4, ContextTiers: []statistics.ContextTierPrice{{Threshold: 1_000_000, Input: 3, Output: 6}}},
+					"model": {Input: 2, Output: 4, ContextTiersEnabled: true, ContextTiers: []statistics.ContextTierPrice{{Threshold: 1_000_000, Input: 3, Output: 6}}},
 					"free":  {},
 				},
 				TierMultipliers: []statistics.TierMultiplier{{Model: "model", Tier: "priority", Multiplier: 2}, {Model: "model", Tier: "flex", Multiplier: 0.5}},
@@ -103,6 +103,21 @@ func TestUsageAPIWindowDetailsCachedAndHistorical(t *testing.T) {
 				}
 			}
 			check(8, 9_300_000, 27.8)
+			price := pricing.Prices["model"]
+			price.ContextTiersEnabled = false
+			pricing.Prices["model"] = price
+			if _, err := s.UpdatePricing(ctx, pricing); err != nil {
+				t.Fatal(err)
+			}
+			want[4].Cost = 18.4
+			check(8, 9_300_000, 23.4)
+			price.ContextTiersEnabled = true
+			pricing.Prices["model"] = price
+			if _, err := s.UpdatePricing(ctx, pricing); err != nil {
+				t.Fatal(err)
+			}
+			want[4].Cost = 22.8
+			check(8, 9_300_000, 27.8)
 			ids := usagemodel.NewStableStringSet(1)
 			ids.Add("detail-0")
 			if result, err := s.Delete(ctx, ids); err != nil || result.Deleted != 1 {
@@ -110,7 +125,7 @@ func TestUsageAPIWindowDetailsCachedAndHistorical(t *testing.T) {
 			}
 			want[4].Requests, want[4].Tokens, want[4].Cost = 2, 3_200_000, 18
 			check(7, 8_200_000, 23)
-			pricing.Prices["model"] = statistics.ModelPrice{Input: 4, Output: 8, ContextTiers: []statistics.ContextTierPrice{{Threshold: 1_000_000, Input: 6, Output: 12}}}
+			pricing.Prices["model"] = statistics.ModelPrice{Input: 4, Output: 8, ContextTiersEnabled: true, ContextTiers: []statistics.ContextTierPrice{{Threshold: 1_000_000, Input: 6, Output: 12}}}
 			if _, err := s.UpdatePricing(ctx, pricing); err != nil {
 				t.Fatal(err)
 			}

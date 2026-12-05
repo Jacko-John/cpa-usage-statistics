@@ -2,7 +2,7 @@
 
 CLIProxyAPI 的持久化用量统计插件。插件将请求用量写入本地 SQLite，并提供受管理鉴权保护的查询、删除、安全统计、手动限流解除和 API Key 禁用接口。
 
-当前版本：`0.5.0`；独立插件 ID：`jacko-usage-statistics`。
+当前版本：`0.6.0`；独立插件 ID：`jacko-usage-statistics`。
 
 ## 建议使用配套的前端面板
 
@@ -67,6 +67,25 @@ Release 包名为 `jacko-usage-statistics_<版本>_<系统>_<架构>.zip`，包�
 切换时停用旧 `usage-statistics` 插件，仅启用新插件；两个版本同时使用同一个数据库会重复收集用量、运行通知任务，且各自的内存统计不会协调。不要将旧插件的 `store` 安装清单复制给新 ID；由自有商店源重新安装生成正确清单。配套新面板使用新 ID 的接口，因此插件和面板应配套切换。
 
 自动限流和手动禁用需要宿主支持插件 JSON 消息协议 `schema_version >= 2`。当前检出的 CLIProxyAPI 支持版本 4。
+
+## 从 v0.5.0 升级到 v0.6.0
+
+继续更新同一个 `jacko-usage-statistics` 插件，并沿用原来的 `data_dir` 或 `USAGE_STATISTICS_DIR`。不要删除、重建数据库或切换数据目录。
+
+- 已有价格没有模型开关字段时，升级后沿用旧版阶梯计价行为，历史费用不会仅因升级而改变。
+- 已明确保存的模型开关保持原值；新添加的模型默认使用基础价。
+- 用量记录、模型单价、阶梯配置、Service Tier 倍率、安全记录、SMTP 配置、订阅和通知历史继续保存在原数据库中。
+- 只有手动修改模型开关或价格时，才按新的设置重算统计成本。已结算的通知周期继续保留结算结果。
+
+升级前对原数据库做一致性备份。例如在安装了 SQLite CLI 的环境中，可以在服务运行时执行：
+
+```sh
+sqlite3 /path/to/usage.db ".backup '/path/to/usage-before-v0.6.0.db'"
+```
+
+通过宿主的插件更新流程替换对应平台的安装包，并更新配套前端。前后端可以分步更新：新版插件兼容旧面板保存价格，新版面板连接旧插件时会提示升级，不会假装支持模型开关。若手动替换动态库，请按宿主要求重载插件或重启服务，避免同时运行两个实例共用同一数据库。
+
+如需回退二进制，保留原数据目录；旧版不识别模型开关，会恢复旧版阶梯计价规则。回退期间避免修改价格配置，以免旧版覆盖新版开关字段。
 
 ## 配置
 
@@ -191,6 +210,7 @@ Content-Type: application/json
       "output": 15,
       "cacheCreate": 0,
       "cacheRead": 0.25,
+      "contextTiersEnabled": false,
       "contextTiers": []
     }
   },
@@ -202,7 +222,20 @@ Content-Type: application/json
 
 价格配置由插件持久化，是统计成本的唯一数据源。`PUT` 会逐条重算历史成本；重建使用独立 WAL 只读快照，普通用量写入继续使用主连接。重建期间的新记录通过内存增量补齐，最终只短暂占用主连接来保存价格并切换统计状态。重建失败时继续使用旧价格和旧统计。
 
-Context tier 仅在请求的上下文 Token 严格大于 `threshold` 时生效；多个 tier 同时命中时选择最高阈值。Service Tier 倍率按模型名称和 `service_tier` 大小写不敏感精确匹配。
+每个模型的价格配置分别包含布尔字段 `contextTiersEnabled`，默认关闭上下文阶梯计价。仅当该模型开启开关，且请求的上下文 Token 严格大于 `threshold` 时应用阶梯价格，多个 tier 同时命中时选择最高阈值。关闭某个模型的开关时，该模型使用基础单价，其他模型不受影响。Service Tier 倍率始终按模型名称和 `service_tier` 大小写不敏感精确匹配。
+
+单独修改某个模型的阶梯开关时使用以下请求，插件保留所有模型的单价、阶梯配置和倍率，并按各模型开关重建历史成本：
+
+```http
+PATCH /v0/management/plugins/jacko-usage-statistics/pricing
+Content-Type: application/json
+```
+
+```json
+{"model": "gpt-5.4", "context_tiers_enabled": false}
+```
+
+`PATCH` 必须携带已配置的模型名称和布尔值；缺少模型返回 400，模型没有价格配置时返回 404。`PUT` 仍替换模型价格和倍率；某个模型未携带 `contextTiersEnabled` 时，保留执行保存时该模型的最新开关值，兼容旧面板。响应中每个模型始终明确返回开关值，不存在全局开关。旧版插件不返回模型级字段，前端应提示升级。
 
 ### 查询预计算统计摘要
 

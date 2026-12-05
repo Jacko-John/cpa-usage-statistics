@@ -64,7 +64,7 @@ func TestUsageAPIWindowsShareBuckets(t *testing.T) {
 	ctx := context.Background()
 	now := statistics.FloorUnix(time.Now().Unix(), 60)
 	pricing := statistics.Pricing{Prices: map[string]statistics.ModelPrice{
-		"model": {Input: 2, Output: 3, CacheRead: 0.5, CacheCreate: 4, ContextTiers: []statistics.ContextTierPrice{{Threshold: 100, Input: 5, Output: 6, CacheRead: 1, CacheCreate: 7}}},
+		"model": {Input: 2, Output: 3, CacheRead: 0.5, CacheCreate: 4, ContextTiersEnabled: true, ContextTiers: []statistics.ContextTierPrice{{Threshold: 100, Input: 5, Output: 6, CacheRead: 1, CacheCreate: 7}}},
 		"free":  {},
 	}, TierMultipliers: []statistics.TierMultiplier{{Model: "model", Tier: "priority", Multiplier: 2}}}
 	var records []usagemodel.Record
