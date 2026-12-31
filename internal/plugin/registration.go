@@ -73,6 +73,9 @@ var registeredManagementRoutes = [...]managementRoute{
 	{Method: "PATCH", Path: managementPricingPath, Description: "Update one model's context tier pricing without changing other models or rates."},
 	{Method: "GET", Path: managementQuotaPath, Description: "Read API-key USD quota configuration and rolling spend status."},
 	{Method: "PUT", Path: managementQuotaPath, Description: "Update API-key USD quota configuration."},
+	// Older hosts without the built-in /plugins/:id/quota provider can still serve v0.7.0 clients.
+	{Method: "GET", Path: managementLegacyQuotaPath, Description: "Read API-key USD quotas (compatibility route)."},
+	{Method: "PUT", Path: managementLegacyQuotaPath, Description: "Update API-key USD quotas (compatibility route)."},
 	{Method: "GET", Path: managementSafetyKeysPath, Description: "List API-key safety counters and current limit state."},
 	{Method: "POST", Path: managementSafetyHistoryPath, Description: "Query safety trigger and limit history for one API key."},
 	{Method: "DELETE", Path: managementSafetyLimitsPath, Description: "Release current API-key safety limits."},

@@ -16,6 +16,9 @@ import (
 )
 
 func TestQuotaManagementRoutesAndInterception(t *testing.T) {
+	if managementQuotaPath != "/plugins/jacko-usage-statistics/usage/quota" {
+		t.Fatalf("quota path must not collide with the host's /plugins/:id/quota: %s", managementQuotaPath)
+	}
 	var methods []string
 	for _, route := range managementRegistration().Routes {
 		if route.Path == managementQuotaPath {
@@ -187,5 +190,40 @@ func TestQuotaManagementRoutesAndInterception(t *testing.T) {
 	})
 	if schema1Resp.StatusCode != 400 {
 		t.Fatalf("schema 1 PUT /quota status = %d body=%s, want 400", schema1Resp.StatusCode, schema1Resp.Body)
+	}
+}
+
+func TestQuotaRevisionRejectsStaleReplacement(t *testing.T) {
+	store := newTestStore(t)
+	useGlobalSafetyStore(t, configuredLimiter(t, store, config.Safety{}), store)
+	read := func(path string) quota.StatusResponse {
+		t.Helper()
+		res := callManagementForTest(t, protocol.ManagementRequest{Method: "GET", Path: path})
+		var snapshot quota.StatusResponse
+		if res.StatusCode != 200 || json.Unmarshal(res.Body, &snapshot) != nil || snapshot.Revision == "" {
+			t.Fatalf("missing quota revision for %s", path)
+		}
+		return snapshot
+	}
+	base := read(managementQuotaPath)
+	write := func(amount float64) int {
+		t.Helper()
+		body, err := json.Marshal(quota.Config{Revision: base.Revision, Default: quota.Limits{Cost24h: amount}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return callManagementForTest(t, protocol.ManagementRequest{Method: "PUT", Path: managementQuotaPath, Body: body}).StatusCode
+	}
+	if code := write(5); code != 200 {
+		t.Fatalf("initial write: %d", code)
+	}
+	if code := write(8); code != 409 {
+		t.Fatalf("stale write: %d", code)
+	}
+	for _, path := range []string{managementQuotaPath, managementLegacyQuotaPath} {
+		got := read(path)
+		if got.Default.Cost24h != 5 || got.Revision == base.Revision {
+			t.Fatalf("unexpected state after conflict: %+v", got)
+		}
 	}
 }

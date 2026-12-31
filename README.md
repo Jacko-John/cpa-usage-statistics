@@ -2,7 +2,7 @@
 
 CLIProxyAPI 的持久化用量统计插件。插件将请求用量写入本地 SQLite，并提供受管理鉴权保护的查询、删除、安全统计、手动限流解除和 API Key 禁用接口。
 
-当前版本：`0.7.0`；独立插件 ID：`jacko-usage-statistics`。
+当前版本：`0.7.1`；独立插件 ID：`jacko-usage-statistics`。
 
 ## 建议使用配套的前端面板
 
@@ -68,6 +68,10 @@ Release 包名为 `jacko-usage-statistics_<版本>_<系统>_<架构>.zip`，包�
 切换时停用旧 `usage-statistics` 插件，仅启用新插件；两个版本同时使用同一个数据库会重复收集用量、运行通知任务，且各自的内存统计不会协调。不要将旧插件的 `store` 安装清单复制给新 ID；由自有商店源重新安装生成正确清单。配套新面板使用新 ID 的接口，因此插件和面板应配套切换。
 
 自动限流、手动禁用和美元限额需要宿主支持插件 JSON 消息协议 `schema_version >= 2`。
+
+## 从 v0.7.0 升级到 v0.7.1
+
+沿用原数据目录和限额配置。新版面板使用 `/plugins/jacko-usage-statistics/usage/quota`，避免与宿主的 `/plugins/:id/quota` 冲突。旧路径仅供未占用该路由的宿主兼容使用。宿主提示跳过旧路径时，新路径仍可使用。
 
 ## 从 v0.6.0 升级到 v0.7.0
 
@@ -345,11 +349,11 @@ Content-Type: application/json
 ### 查看和设置 API Key 美元限额
 
 ```http
-GET /v0/management/plugins/jacko-usage-statistics/quota
+GET /v0/management/plugins/jacko-usage-statistics/usage/quota
 ```
 
 ```http
-PUT /v0/management/plugins/jacko-usage-statistics/quota
+PUT /v0/management/plugins/jacko-usage-statistics/usage/quota
 Content-Type: application/json
 ```
 
@@ -364,7 +368,7 @@ Content-Type: application/json
 }
 ```
 
-- `PUT` 全量替换配置。修改单个 Key 时，先用 `GET` 读取配置，保留其他规则，再提交 `enabled`、`default` 和 `keys`。
+- `PUT` 全量替换配置。修改单个 Key 时，先用 `GET` 读取配置，保留其他规则，再提交 `enabled`、`default`、`keys` 和读取到的 `revision`。配置已变更或插件已重载时，旧 `revision` 会收到 HTTP 409，请重新读取配置后再修改。未携带 `revision` 的请求仍按全量替换处理。
 - 花费按请求时间使用滚动分钟桶统计，直接读取内存，不查询 SQLite。任一启用的窗口达到限额后，插件拦截后续请求。已经放行的并发请求仍会继续执行。
 - 花费按当前模型价格估算。未配置价格的模型不计入金额，修改价格会重算窗口内的历史花费。
 - 手动删除或自动清理明细会同步扣减花费。建议将 `retention_days` 设为 `0` 或至少覆盖最长限额周期，例如使用 30 天限额时至少保留 30 天。

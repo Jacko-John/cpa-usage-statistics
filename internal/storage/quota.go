@@ -51,6 +51,10 @@ func (s *Store) SaveQuota(ctx context.Context, cfg quota.Config) (quota.Config, 
 		return quota.Config{}, fmt.Errorf("usage sqlite encode quota: %w", err)
 	}
 	if err := s.WithConn(ctx, func(conn *sql.Conn) error {
+		// The writer connection serializes this check, the commit and the revision change.
+		if cfg.Revision != "" && cfg.Revision != s.quota.Revision() {
+			return quota.ErrConflict
+		}
 		_, execErr := conn.ExecContext(ctx, `
 INSERT INTO api_key_quota (name, config)
 VALUES (?, ?)

@@ -38,6 +38,9 @@ func quotaPut(req protocol.ManagementRequest) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), insertTimeout)
 	defer cancel()
 	if _, err := store.SaveQuota(ctx, *body); err != nil {
+		if errors.Is(err, quota.ErrConflict) {
+			return protocol.OK(managementErrorResponse(409, err.Error()))
+		}
 		if errors.Is(err, quota.ErrInvalidConfig) {
 			return protocol.OK(managementErrorResponse(400, err.Error()))
 		}

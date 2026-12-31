@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	usagemodel "github.com/Jacko-John/cpa-usage-statistics/internal/model"
+	"github.com/google/uuid"
 )
 
 const (
@@ -19,6 +20,7 @@ const (
 )
 
 var ErrInvalidConfig = errors.New("invalid quota config")
+var ErrConflict = errors.New("quota configuration changed")
 
 // Limits defines rolling USD spending limits; 0 means unlimited.
 type Limits struct {
@@ -37,9 +39,11 @@ type KeyRule struct {
 
 // Config persists the plugin's USD quota policy.
 type Config struct {
-	Enabled bool               `json:"enabled"`
-	Default Limits             `json:"default"`
-	Keys    map[string]KeyRule `json:"keys"`
+	// Revision is a write precondition. NormalizeConfig excludes it from persistent data.
+	Revision string             `json:"revision,omitempty"`
+	Enabled  bool               `json:"enabled"`
+	Default  Limits             `json:"default"`
+	Keys     map[string]KeyRule `json:"keys"`
 }
 
 // Usage holds an API key's current rolling USD spend.
@@ -81,8 +85,9 @@ type KeyStatus struct {
 	ExceededWindow string  `json:"exceeded_window,omitempty"`
 }
 
-// StatusResponse is returned by GET/PUT /quota.
+// StatusResponse is returned by GET/PUT /usage/quota.
 type StatusResponse struct {
+	Revision string             `json:"revision"`
 	Enabled  bool               `json:"enabled"`
 	Default  Limits             `json:"default"`
 	Keys     map[string]KeyRule `json:"keys"`
@@ -181,9 +186,10 @@ func (m *Manager) Replace(cfg Config) {
 	}
 	m.mu.Lock()
 	m.config = Config{
-		Enabled: cfg.Enabled,
-		Default: cfg.Default,
-		Keys:    keys,
+		Revision: uuid.NewString(),
+		Enabled:  cfg.Enabled,
+		Default:  cfg.Default,
+		Keys:     keys,
 	}
 	m.scopes = scopes
 	m.mu.Unlock()
@@ -199,6 +205,12 @@ func (m *Manager) Enabled() bool {
 	return enabled
 }
 
+func (m *Manager) Revision() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.config.Revision
+}
+
 func (m *Manager) Config() Config {
 	if m == nil {
 		return Config{Keys: map[string]KeyRule{}}
@@ -210,9 +222,10 @@ func (m *Manager) Config() Config {
 		keys[key] = rule
 	}
 	return Config{
-		Enabled: m.config.Enabled,
-		Default: m.config.Default,
-		Keys:    keys,
+		Revision: m.config.Revision,
+		Enabled:  m.config.Enabled,
+		Default:  m.config.Default,
+		Keys:     keys,
 	}
 }
 
@@ -293,6 +306,7 @@ func (m *Manager) Snapshot(usageByKey map[string]Usage) StatusResponse {
 	})
 
 	return StatusResponse{
+		Revision: cfg.Revision,
 		Enabled:  cfg.Enabled,
 		Default:  cfg.Default,
 		Keys:     cfg.Keys,

@@ -74,7 +74,7 @@ func handleManagement(request []byte) ([]byte, error) {
 		case "PATCH":
 			return usagePricingPatch(req)
 		}
-	case managementQuotaPath:
+	case managementQuotaPath, managementLegacyQuotaPath:
 		switch method {
 		case "GET":
 			return quotaGet()
