@@ -41,10 +41,13 @@ func TestRegistrationNegotiatesSchemaAndInterceptorCapability(t *testing.T) {
 		retentionDays.Store(previousRetention)
 	})
 
-	configureForSchemaTest(t, 4, filepath.Join(tempDir, "v4"))
+	configureForSchemaTest(t, 16, filepath.Join(tempDir, "v16"))
 	registration := registerResponse(Metadata{})
-	if registration.SchemaVersion != 2 || !registration.Capabilities.RequestInterceptor {
-		t.Fatalf("schema 4 registration = %+v", registration)
+	if registration.SchemaVersion != 7 ||
+		!registration.Capabilities.RequestInterceptor ||
+		!registration.Capabilities.RequestInterceptorOmitBodyBefore ||
+		!registration.Capabilities.RequestInterceptorOmitBodyAfter {
+		t.Fatalf("schema 16 registration = %+v", registration)
 	}
 	fields := registration.Metadata.ConfigFields
 	if len(fields) != 6 ||
@@ -55,13 +58,26 @@ func TestRegistrationNegotiatesSchemaAndInterceptorCapability(t *testing.T) {
 		t.Fatalf("registration config fields = %+v", fields)
 	}
 	if !(safety.InspectRequest(nil).APIKeyError != "") {
-		t.Fatal("rate limiting was disabled for schema 4")
+		t.Fatal("rate limiting was disabled for schema 16")
+	}
+
+	closeStore()
+	configureForSchemaTest(t, 4, filepath.Join(tempDir, "v4"))
+	registration = registerResponse(Metadata{})
+	if registration.SchemaVersion != 4 ||
+		!registration.Capabilities.RequestInterceptor ||
+		registration.Capabilities.RequestInterceptorOmitBodyBefore ||
+		registration.Capabilities.RequestInterceptorOmitBodyAfter {
+		t.Fatalf("schema 4 registration = %+v", registration)
 	}
 
 	closeStore()
 	configureForSchemaTest(t, 1, filepath.Join(tempDir, "v1"))
 	registration = registerResponse(Metadata{})
-	if registration.SchemaVersion != 1 || registration.Capabilities.RequestInterceptor {
+	if registration.SchemaVersion != 1 ||
+		registration.Capabilities.RequestInterceptor ||
+		registration.Capabilities.RequestInterceptorOmitBodyBefore ||
+		registration.Capabilities.RequestInterceptorOmitBodyAfter {
 		t.Fatalf("schema 1 registration = %+v", registration)
 	}
 	if safety.InspectRequest(nil).APIKeyError != "" {

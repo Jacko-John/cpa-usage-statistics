@@ -2,6 +2,8 @@ package statistics
 
 import (
 	"strings"
+
+	usagemodel "github.com/Jacko-John/cpa-usage-statistics/internal/model"
 )
 
 type usageDimensionID uint32
@@ -333,6 +335,11 @@ func (state *Accumulator) subtract(removed *Accumulator) {
 	}
 	if len(removed.CredentialHours) > 0 && len(state.CredentialHours) == 0 {
 		state.CredentialHours = make(map[int64]*credentialTimeBucket)
+	}
+	for apiKey := range removed.All.APIs {
+		if _, exists := state.All.APIs[apiKey]; !exists {
+			delete(state.KeyScopes, usagemodel.CallerScope(apiKey))
+		}
 	}
 	state.releaseDimensions(&removed.All)
 }

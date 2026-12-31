@@ -21,6 +21,7 @@ type Limiter struct {
 	mu            sync.RWMutex
 	config        config.Safety
 	states        map[string]usagemodel.SafetyState
+	scopes        map[string]string
 	disabledCount int
 	configured    bool
 }
@@ -50,14 +51,19 @@ func (l *Limiter) Configure(ctx context.Context, store Store, cfg config.Safety,
 		return err
 	}
 	disabledCount := 0
-	for _, state := range states {
+	scopes := make(map[string]string, len(states))
+	for apiKey, state := range states {
 		if state.ManualDisabled {
 			disabledCount++
+		}
+		if scope := usagemodel.CallerScope(apiKey); scope != "" {
+			scopes[scope] = apiKey
 		}
 	}
 	cfg.RateLimitEnabled = cfg.RateLimitEnabled && interceptionSupported
 	l.config = cfg
 	l.states = states
+	l.scopes = scopes
 	l.disabledCount = disabledCount
 	l.configured = true
 	return nil
@@ -77,6 +83,12 @@ func (l *Limiter) StoreUsage(ctx context.Context, store Store, record usagemodel
 		return err
 	}
 	l.states[record.APIKey] = next
+	if scope := usagemodel.CallerScope(record.APIKey); scope != "" {
+		if l.scopes == nil {
+			l.scopes = make(map[string]string)
+		}
+		l.scopes[scope] = record.APIKey
+	}
 	return nil
 }
 
@@ -120,6 +132,37 @@ type Decision struct {
 	APIKeyError    string
 	ManualDisabled bool
 	BlockedUntil   int64
+}
+
+func (l *Limiter) Active() bool {
+	l.mu.RLock()
+	active := l.config.RateLimitEnabled || l.disabledCount > 0
+	l.mu.RUnlock()
+	return active
+}
+
+func (l *Limiter) ResolveScope(scope string) (string, bool) {
+	if scope == "" {
+		return "", false
+	}
+	l.mu.RLock()
+	apiKey, ok := l.scopes[scope]
+	l.mu.RUnlock()
+	return apiKey, ok
+}
+
+func (l *Limiter) InspectAPIKey(apiKey string) Decision {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if !l.config.RateLimitEnabled && l.disabledCount == 0 {
+		return Decision{}
+	}
+	state := l.states[apiKey]
+	decision := Decision{ManualDisabled: state.ManualDisabled}
+	if l.config.RateLimitEnabled {
+		decision.BlockedUntil = state.BlockedUntil
+	}
+	return decision
 }
 
 func (l *Limiter) InspectRequest(headers http.Header) Decision {
@@ -306,4 +349,9 @@ func DescribeHistory(record usagemodel.SafetyHistory, now int64) HistoryItem {
 	return HistoryItem{SafetyHistory: record, Status: status}
 }
 
-func New() *Limiter { return &Limiter{states: make(map[string]usagemodel.SafetyState)} }
+func New() *Limiter {
+	return &Limiter{
+		states: make(map[string]usagemodel.SafetyState),
+		scopes: make(map[string]string),
+	}
+}

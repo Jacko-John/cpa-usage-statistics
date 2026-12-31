@@ -48,6 +48,7 @@ func (s *Store) initSchema(ctx context.Context) error {
 		createSafetyStateSQL,
 		createSafetyHistorySQL,
 		createUsagePricingSQL,
+		createAPIKeyQuotaSQL,
 		createSafetyHistoryIndexSQL,
 	}
 	for _, statement := range statements {

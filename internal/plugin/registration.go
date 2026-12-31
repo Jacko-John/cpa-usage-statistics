@@ -28,9 +28,11 @@ type configFieldInfo struct {
 }
 
 type capabilitiesInfo struct {
-	RequestInterceptor bool `json:"request_interceptor"`
-	UsagePlugin        bool `json:"usage_plugin"`
-	ManagementAPI      bool `json:"management_api"`
+	RequestInterceptor               bool `json:"request_interceptor"`
+	RequestInterceptorOmitBodyBefore bool `json:"request_interceptor_omit_body_before,omitempty"`
+	RequestInterceptorOmitBodyAfter  bool `json:"request_interceptor_omit_body_after,omitempty"`
+	UsagePlugin                      bool `json:"usage_plugin"`
+	ManagementAPI                    bool `json:"management_api"`
 }
 
 type managementRegistrationPayload struct {
@@ -69,6 +71,8 @@ var registeredManagementRoutes = [...]managementRoute{
 	{Method: "GET", Path: managementPricingPath, Description: "Read the persisted usage pricing configuration."},
 	{Method: "PUT", Path: managementPricingPath, Description: "Update usage pricing and rebuild precomputed costs."},
 	{Method: "PATCH", Path: managementPricingPath, Description: "Update one model's context tier pricing without changing other models or rates."},
+	{Method: "GET", Path: managementQuotaPath, Description: "Read API-key USD quota configuration and rolling spend status."},
+	{Method: "PUT", Path: managementQuotaPath, Description: "Update API-key USD quota configuration."},
 	{Method: "GET", Path: managementSafetyKeysPath, Description: "List API-key safety counters and current limit state."},
 	{Method: "POST", Path: managementSafetyHistoryPath, Description: "Query safety trigger and limit history for one API key."},
 	{Method: "DELETE", Path: managementSafetyLimitsPath, Description: "Release current API-key safety limits."},
@@ -91,9 +95,11 @@ func registerResponse(metadata Metadata) registerResponsePayload {
 			ConfigFields:     registrationConfigFields[:],
 		},
 		Capabilities: capabilitiesInfo{
-			RequestInterceptor: schemaVersion >= 2,
-			UsagePlugin:        true,
-			ManagementAPI:      true,
+			RequestInterceptor:               schemaVersion >= 2,
+			RequestInterceptorOmitBodyBefore: schemaVersion >= 7,
+			RequestInterceptorOmitBodyAfter:  schemaVersion >= 7,
+			UsagePlugin:                      true,
+			ManagementAPI:                    true,
 		},
 	}
 }

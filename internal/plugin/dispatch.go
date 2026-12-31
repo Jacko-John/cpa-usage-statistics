@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	pluginSchemaVersion uint32 = 2
+	pluginSchemaVersion uint32 = 7
 	pluginID                   = protocol.PluginID
 	pluginName                 = "Jacko Usage Statistics"
 
@@ -15,6 +15,7 @@ const (
 	managementUsagePath                     = "/plugins/" + pluginID + "/usage"
 	managementUsageCredentialWindowsPath    = managementUsagePath + "/credential-windows"
 	managementPricingPath                   = "/plugins/" + pluginID + "/pricing"
+	managementQuotaPath                     = "/plugins/" + pluginID + "/quota"
 	managementSafetyKeysPath                = "/plugins/" + pluginID + "/safety/keys"
 	managementSafetyHistoryPath             = "/plugins/" + pluginID + "/safety/history"
 	managementSafetyLimitsPath              = "/plugins/" + pluginID + "/safety/limits"

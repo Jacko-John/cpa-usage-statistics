@@ -7,13 +7,17 @@ import (
 	"strings"
 	"time"
 
+	usagemodel "github.com/Jacko-John/cpa-usage-statistics/internal/model"
 	"github.com/Jacko-John/cpa-usage-statistics/internal/protocol"
+	"github.com/Jacko-John/cpa-usage-statistics/internal/quota"
 	safetycontrol "github.com/Jacko-John/cpa-usage-statistics/internal/safety"
+	"github.com/Jacko-John/cpa-usage-statistics/internal/storage"
 )
 
 type requestInterceptRequest struct {
 	SourceFormat string
 	Headers      http.Header
+	CallerScope  string
 }
 
 type requestInterceptResponse struct {
@@ -61,21 +65,59 @@ func interceptRequestBefore(request []byte) ([]byte, error) {
 	if err := json.Unmarshal(request, &req); err != nil {
 		return nil, err
 	}
-	now := time.Now().Unix()
-	decision := safety.InspectRequest(req.Headers)
-	switch decision.APIKeyError {
+	store := currentStore()
+	safetyActive := safety.Active()
+	quotaActive := store != nil && store.QuotaEnabled()
+	if !safetyActive && !quotaActive {
+		return emptyInterceptorEnvelope, nil
+	}
+
+	apiKey, apiKeyError := resolveInterceptAPIKey(req, store)
+	switch apiKeyError {
 	case safetycontrol.UnsupportedAPIKeyTransport:
-		return terminatedRequest(req.SourceFormat, http.StatusUnauthorized, decision.APIKeyError, "A supported API key request header is required.", 0)
+		return terminatedRequest(req.SourceFormat, http.StatusUnauthorized, apiKeyError, "A supported API key request header is required.", 0)
 	case safetycontrol.AmbiguousAPIKey:
-		return terminatedRequest(req.SourceFormat, http.StatusBadRequest, decision.APIKeyError, "Multiple different API keys were provided.", 0)
+		return terminatedRequest(req.SourceFormat, http.StatusBadRequest, apiKeyError, "Multiple different API keys were provided.", 0)
 	}
-	if decision.ManualDisabled {
-		return terminatedRequest(req.SourceFormat, http.StatusForbidden, safetycontrol.SafetyDisabledCode, safetycontrol.SafetyDisabledMessage, 0)
+	if apiKey == "" {
+		return emptyInterceptorEnvelope, nil
 	}
-	if decision.BlockedUntil > now {
-		return terminatedRequest(req.SourceFormat, http.StatusTooManyRequests, safetycontrol.SafetyRateLimitedCode, safetycontrol.SafetyRateLimitedMessage, decision.BlockedUntil-now)
+
+	now := time.Now().Unix()
+	if safetyActive {
+		decision := safety.InspectAPIKey(apiKey)
+		if decision.ManualDisabled {
+			return terminatedRequest(req.SourceFormat, http.StatusForbidden, safetycontrol.SafetyDisabledCode, safetycontrol.SafetyDisabledMessage, 0)
+		}
+		if decision.BlockedUntil > now {
+			return terminatedRequest(req.SourceFormat, http.StatusTooManyRequests, safetycontrol.SafetyRateLimitedCode, safetycontrol.SafetyRateLimitedMessage, decision.BlockedUntil-now)
+		}
+	}
+	if quotaActive {
+		decision := store.CheckQuota(apiKey, now)
+		if decision.Exceeded {
+			return terminatedRequest(req.SourceFormat, http.StatusTooManyRequests, quota.QuotaExceededCode, decision.Message(), 0)
+		}
 	}
 	return emptyInterceptorEnvelope, nil
+}
+
+func resolveInterceptAPIKey(req requestInterceptRequest, store *storage.Store) (string, string) {
+	if scope := strings.TrimSpace(req.CallerScope); scope != "" {
+		if store != nil {
+			if apiKey, ok := store.ResolveAPIKeyScope(scope); ok {
+				return apiKey, ""
+			}
+		}
+		if apiKey, ok := safety.ResolveScope(scope); ok {
+			return apiKey, ""
+		}
+		if headerKey, errCode := safetycontrol.ExtractAPIKey(req.Headers); errCode == "" && usagemodel.CallerScope(headerKey) == scope {
+			return headerKey, ""
+		}
+		return "", ""
+	}
+	return safetycontrol.ExtractAPIKey(req.Headers)
 }
 
 func interceptRequestAfter([]byte) ([]byte, error) {

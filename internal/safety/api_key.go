@@ -11,6 +11,10 @@ const (
 	bearerScheme               = "Bearer"
 )
 
+func ExtractAPIKey(headers http.Header) (string, string) {
+	return extractAPIKey(headers)
+}
+
 func extractAPIKey(headers http.Header) (string, string) {
 	// CLIProxyAPI passes canonical http.Header keys, so direct lookups avoid scanning unrelated headers.
 	apiKey, errorCode := mergeHeaderAPIKeys("", headers["Authorization"], true)

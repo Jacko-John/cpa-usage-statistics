@@ -2,7 +2,7 @@
 
 CLIProxyAPI 的持久化用量统计插件。插件将请求用量写入本地 SQLite，并提供受管理鉴权保护的查询、删除、安全统计、手动限流解除和 API Key 禁用接口。
 
-当前版本：`0.6.0`；独立插件 ID：`jacko-usage-statistics`。
+当前版本：`0.7.0`；独立插件 ID：`jacko-usage-statistics`。
 
 ## 建议使用配套的前端面板
 
@@ -28,6 +28,7 @@ remote-management:
 - 查看安全触发历史和历史限流记录。
 - 手动解除 API Key 的当前限制并清空其滑动窗口。
 - 永久禁用已经记录安全状态的 API Key，并在重新启用时同时解除自动限流。
+- 按 API Key 设置滚动 24h / 7d / 30d 美元限额（支持全局默认限额、单 Key 覆盖与豁免），超额后在进入上游前返回 HTTP 429。
 - 保存多个 SMTP 配置，在 QQ 邮箱及其他邮箱服务商之间切换；每次使用一个发件邮箱。
 
 ## 安装
@@ -66,7 +67,13 @@ Release 包名为 `jacko-usage-statistics_<版本>_<系统>_<架构>.zip`，包�
 
 切换时停用旧 `usage-statistics` 插件，仅启用新插件；两个版本同时使用同一个数据库会重复收集用量、运行通知任务，且各自的内存统计不会协调。不要将旧插件的 `store` 安装清单复制给新 ID；由自有商店源重新安装生成正确清单。配套新面板使用新 ID 的接口，因此插件和面板应配套切换。
 
-自动限流和手动禁用需要宿主支持插件 JSON 消息协议 `schema_version >= 2`。当前检出的 CLIProxyAPI 支持版本 4。
+自动限流、手动禁用和美元限额需要宿主支持插件 JSON 消息协议 `schema_version >= 2`。
+
+## 从 v0.6.0 升级到 v0.7.0
+
+沿用原插件 ID 和数据目录。插件首次启动会自动创建 `api_key_quota` 表，默认关闭美元限额。已有用量、价格、安全状态和通知设置继续保留。
+
+启用前请核对模型价格和用量保留天数。首次开启会计入滚动窗口内已保留的历史花费，已到限的 Key 从下一次请求起会收到 HTTP 429。可通过支持美元限额的配套面板或 [限额管理 API](#查看和设置-api-key-美元限额) 配置。
 
 ## 从 v0.5.0 升级到 v0.6.0
 
@@ -122,9 +129,11 @@ plugins:
 - 安全配置无效时关闭限流，原有用量统计继续工作。
 - 运行中修改 `threshold` 或 `window` 会清空所有 Key 的当前滑动窗口；累计触发次数、累计限流次数和未到期限制不清空。
 
-## API Key 请求头
+## API Key 识别
 
-启用 `rate_limit_enabled` 或存在手动禁用的 Key 时，插件只从以下请求头提取 API Key：
+启用自动限流、手动禁用或美元限额时，插件优先使用宿主提供的 `CallerScope` 匹配已鉴权的 Key。宿主通过 URL 查询参数完成鉴权并传入该字段时，同样可以识别已记录的 Key。
+
+宿主未提供 `CallerScope` 时，插件仅从以下请求头提取 API Key：
 
 ```http
 Authorization: Bearer <APIKey>
@@ -133,13 +142,13 @@ X-Api-Key: <APIKey>
 X-Goog-Api-Key: <APIKey>
 ```
 
-提取规则：
+请求头回退规则：
 
 - API Key 只清理首尾空白，不修改大小写。
 - 多个请求头包含相同 Key 时按同一个 Key 处理。
 - 多个请求头包含不同 Key 时返回 HTTP 400，错误码为 `ambiguous_api_key`。
 - 没有受支持请求头时返回 HTTP 401，错误码为 `unsupported_api_key_transport`。
-- URL 查询参数 `key` 和 `auth_token` 不受支持。
+- 插件不会直接解析 URL 查询参数 `key` 或 `auth_token`。
 
 ## 管理 API
 
@@ -332,6 +341,38 @@ Content-Type: application/json
 ```
 
 安全历史关联的用量记录不会被删除；删除请求中的此类 ID 会保留在现有 `missing` 列表中，以保持接口结构兼容。
+
+### 查看和设置 API Key 美元限额
+
+```http
+GET /v0/management/plugins/jacko-usage-statistics/quota
+```
+
+```http
+PUT /v0/management/plugins/jacko-usage-statistics/quota
+Content-Type: application/json
+```
+
+```json
+{
+  "enabled": true,
+  "default": { "cost_24h": 5, "cost_7d": 20, "cost_30d": 0 },
+  "keys": {
+    "cpa-admin-key": { "exempt": true },
+    "cpa-client-key-1": { "exempt": false, "cost_24h": 15, "cost_7d": 50, "cost_30d": 0 }
+  }
+}
+```
+
+- `PUT` 全量替换配置。修改单个 Key 时，先用 `GET` 读取配置，保留其他规则，再提交 `enabled`、`default` 和 `keys`。
+- 花费按请求时间使用滚动分钟桶统计，直接读取内存，不查询 SQLite。任一启用的窗口达到限额后，插件拦截后续请求。已经放行的并发请求仍会继续执行。
+- 花费按当前模型价格估算。未配置价格的模型不计入金额，修改价格会重算窗口内的历史花费。
+- 手动删除或自动清理明细会同步扣减花费。建议将 `retention_days` 设为 `0` 或至少覆盖最长限额周期，例如使用 30 天限额时至少保留 30 天。
+- `0` 表示对应周期不限；未在 `keys` 中单独配置的 Key 使用 `default`；设置 `exempt: true` 的 Key 不受限额约束。
+- 响应同时返回持久化配置及已知 API Key 的实时滚动花费与超额状态（`statuses`）。
+- 超额请求在进入上游前返回 HTTP `429` 与错误码 `quota_exceeded`，兼容 OpenAI/Codex、Claude 与 Gemini 错误结构，不泄露完整 API Key。
+- 优先使用宿主传入的 `CallerScope` 识别已鉴权 API Key（兼容查询参数鉴权并防止伪造请求头绕过），老宿主回退请求头提取；协商 `schema_version >= 7` 时声明省略请求体拷贝以降低热路径开销。
+- 启用限额需要宿主支持 `schema_version >= 2` 且已配置客户端 API Key；未启用客户端鉴权（`api-keys` 为空）的本地匿名实例请保持限额关闭。
 
 ### 查看每个 API Key 的安全状态
 
@@ -611,15 +652,16 @@ cyber_policy
 
 ## 存储与性能
 
-SQLite 新增两张小表：
+SQLite 使用以下表保存安全状态和限额配置：
 
 - `api_key_safety_state`：每个触发过安全提醒的 API Key 一行。
 - `api_key_safety_history`：每次 `cyber_policy` 触发一行。
+- `api_key_quota`：保存当前默认限额和各 Key 的覆盖规则。
 
 请求热路径为：
 
 ```text
-请求头提取 → 内存 Map 查询 → 放行或返回 403/429
+识别 API Key → 检查手动禁用、自动限流和美元限额 → 放行或返回 403/429
 ```
 
 普通请求限流检查：
@@ -650,6 +692,7 @@ SQLite 表不使用 `CHECK` 约束。请求数据写入前由 Go 对延迟、Tok
 | `storage` | SQLite 连接、迁移、用量与安全数据持久化、价格重算协调 |
 | `statistics` | 价格计算、增量聚合、时间桶和历史窗口补查 |
 | `notifications` | 设置、订阅、周期结算、历史、发件队列、SMTP 和邮件渲染 |
+| `quota` | API Key 滚动美元限额规则校验、内存判定与状态汇总 |
 | `safety` | API Key 提取、安全错误识别和限流状态变更 |
 
 `plugin` 负责组装各模块，业务模块不反向引用它。通知模块使用存储层的唯一连接；修改价格前，存储层通过结算接口按旧价格封存已结束的通知周期。数据库写入成功后才更新内存统计，关闭数据库前先停止并等待通知任务退出。
@@ -669,8 +712,7 @@ SMTP 测试启动本地 TLS 服务，不发送真实邮件。发布继续使用 
 
 ## 已知限制
 
-- 只支持请求头 API Key。
-- 不支持查询参数认证、其他认证插件、Realtime 临时客户端密钥或匿名请求的按 Key 限流。
+- 查询参数鉴权依赖宿主提供 `CallerScope`。不支持其他认证插件、Realtime 临时客户端密钥或匿名请求的按 Key 限流。
 - 本功能面向正常 Agent 客户端，不是无法绕过的安全边界。
 - SQLite 状态只在单个 CLIProxyAPI 实例内共享。
 - 限流状态由 `usage.handle` 异步激活，首次触发与后续拦截之间存在极短竞态窗口。

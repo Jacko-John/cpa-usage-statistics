@@ -61,6 +61,7 @@ type Accumulator struct {
 	CredentialMinutes    map[int64]*credentialTimeBucket
 	CredentialHours      map[int64]*credentialTimeBucket
 	CredentialIdentities map[string]credentialIdentityReference
+	KeyScopes            map[string]string
 	AdvancedMinute       int64
 	OldestMinute         int64
 	OldestHour           int64
@@ -114,6 +115,12 @@ type APIWindowQuery struct {
 	End    int64
 }
 
+type APIKeyCostWindow struct {
+	Cost24h float64
+	Cost7d  float64
+	Cost30d float64
+}
+
 type APIWindowSummary struct {
 	Requests int64
 	Tokens   int64
@@ -148,6 +155,7 @@ func NewAccumulator(now int64, pricing Pricing, pricingKey string) Accumulator {
 		CredentialMinutes:    make(map[int64]*credentialTimeBucket),
 		CredentialHours:      make(map[int64]*credentialTimeBucket),
 		CredentialIdentities: make(map[string]credentialIdentityReference),
+		KeyScopes:            make(map[string]string),
 		AdvancedMinute:       FloorUnix(now, StatisticsMinute),
 		OldestMinute:         FloorUnix(now-credentialHistoryRange, StatisticsMinute),
 		OldestHour:           FloorUnix(now-credentialHistoryRange, StatisticsHour),
@@ -279,4 +287,49 @@ func (s *Engine) CredentialWindowsJSON(queries []CredentialWindowQuery, now int6
 		}
 	}
 	return json.Marshal(result)
+}
+
+func (s *Engine) APIKeyCosts(apiKey string, now int64) APIKeyCostWindow {
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" {
+		return APIKeyCostWindow{}
+	}
+	s.lockCurrentForRead(now)
+	defer s.mu.RUnlock()
+	return s.state.apiKeyCosts(apiKey)
+}
+
+func (s *Engine) AllAPIKeyCosts(now int64) map[string]APIKeyCostWindow {
+	s.lockCurrentForRead(now)
+	defer s.mu.RUnlock()
+	result := make(map[string]APIKeyCostWindow, len(s.state.KeyScopes))
+	for _, apiKey := range s.state.KeyScopes {
+		result[apiKey] = s.state.apiKeyCosts(apiKey)
+	}
+	return result
+}
+
+func (s *Engine) LookupAPIKeyByScope(scope string) (string, bool) {
+	if scope == "" {
+		return "", false
+	}
+	s.mu.RLock()
+	apiKey, ok := s.state.KeyScopes[scope]
+	s.mu.RUnlock()
+	return apiKey, ok
+}
+
+func (state *Accumulator) apiKeyCosts(apiKey string) APIKeyCostWindow {
+	return APIKeyCostWindow{
+		Cost24h: rangeAPICost(&state.Ranges[statisticsRange24h].Data, apiKey),
+		Cost7d:  rangeAPICost(&state.Ranges[statisticsRange7d].Data, apiKey),
+		Cost30d: rangeAPICost(&state.Ranges[statisticsRange30d].Data, apiKey),
+	}
+}
+
+func rangeAPICost(data *UsageSummaryData, apiKey string) float64 {
+	if api := data.APIs[apiKey]; api != nil {
+		return api.TotalCost
+	}
+	return 0
 }

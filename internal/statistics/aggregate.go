@@ -130,6 +130,14 @@ func newUsageStatisticsRecord(record usagemodel.Record) Entry {
 }
 
 func (state *Accumulator) AddRecord(record Entry, now int64) {
+	if apiKey := strings.TrimSpace(record.APIKey); apiKey != "" {
+		if scope := usagemodel.CallerScope(apiKey); scope != "" {
+			if state.KeyScopes == nil {
+				state.KeyScopes = make(map[string]string)
+			}
+			state.KeyScopes[scope] = apiKey
+		}
+	}
 	cost := calculateStatisticsRecordCost(record, state.Pricing.Prices, state.TierMultipliers)
 	contribution := state.newRecordContribution(record, cost)
 	state.All.add(&contribution)

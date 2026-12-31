@@ -11,6 +11,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/Jacko-John/cpa-usage-statistics/internal/quota"
 	"github.com/Jacko-John/cpa-usage-statistics/internal/statistics"
 )
 
@@ -19,6 +20,7 @@ type Store struct {
 	db            *sql.DB
 	path          string
 	statistics    *statistics.Engine
+	quota         *quota.Manager
 	notifications PeriodSettler
 	rebuildMu     sync.Mutex
 }
@@ -60,6 +62,12 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	quotaCfg, err := store.loadQuotaConfig(ctx)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	store.quota = quota.NewManager(quotaCfg)
 	if err := store.statistics.Rebuild(ctx, db, pricing); err != nil {
 		_ = db.Close()
 		return nil, err
